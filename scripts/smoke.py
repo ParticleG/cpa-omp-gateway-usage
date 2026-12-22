@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a packaged plugin ZIP against the official native CPA v8.0.43 build."""
+"""Verify a packaged quota provider against an official native CPA build."""
 
 import hashlib
 import json
@@ -21,12 +21,12 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-CPA_VERSION = "8.0.43"
+CPA_VERSION = "8.0.44"
 CPA_TAG = f"v{CPA_VERSION}"
 CPA_REPOSITORY = "router-for-me/CLIProxyAPI"
 PLUGIN = "omp-gateway-usage"
-USAGE_PATH = f"/v0/management/plugins/{PLUGIN}/usage"
-RESOURCE_PATH = f"/v0/resource/plugins/{PLUGIN}/status"
+QUOTA_PATH = f"/v8/management/plugins/{PLUGIN}/quota"
+CREDENTIAL = Path(__file__).resolve().parents[1] / "omp-gateway.json"
 GATEWAY_TOKEN = "synthetic-gateway-token"
 PRIVATE_SENTINEL = "private-account@example.test"
 LIBRARY_EXTENSIONS = {"linux": ".so", "darwin": ".dylib", "windows": ".dll"}
@@ -50,6 +50,7 @@ class Gateway(BaseHTTPRequestHandler):
         if self.path != "/v1/usage" or self.headers.get("Authorization") != f"Bearer {GATEWAY_TOKEN}":
             self.send_error(403)
             return
+        self.server.usage_requests += 1
         now = int(time.time() * 1000)
         body = json.dumps({
             "generatedAt": now,
@@ -61,6 +62,14 @@ class Gateway(BaseHTTPRequestHandler):
                     "label": "Claude 5 Hour",
                     "window": {"durationMs": 18000000, "resetsAt": now + 18000000},
                     "amount": {"unit": "percent", "usedFraction": 0.25},
+                }, {
+                    "label": "Claude 7 Day",
+                    "window": {"durationMs": 604800000, "resetsAt": now + 604800000},
+                    "amount": {"unit": "percent", "usedFraction": 0.5},
+                }, {
+                    "label": "Claude 7 Day (Fable)",
+                    "window": {"durationMs": 604800000, "resetsAt": now + 604800000},
+                    "amount": {"unit": "percent", "usedFraction": 0},
                 }],
             }],
         }).encode()
@@ -81,8 +90,11 @@ def redact(text, values):
     return text
 
 
-def fetch(base, path, token=None, timeout=15):
+def fetch(base, path, token=None, timeout=15, *, payload=None):
     request = urllib.request.Request(base + path)
+    if payload is not None:
+        request.data = json.dumps(payload).encode()
+        request.add_header("Content-Type", "application/json")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
     try:
@@ -298,6 +310,7 @@ def main():
 
         gateway = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
         gateway.daemon_threads = True
+        gateway.usage_requests = 0
         thread = threading.Thread(target=gateway.serve_forever, daemon=True)
         thread.start()
         try:
@@ -329,7 +342,10 @@ def main():
                 "usage-statistics-enabled": False,
                 "discovery": {"enabled": False},
             }
-            (root / "auth").mkdir()
+            auth = root / "auth"
+            auth.mkdir()
+            shutil.copyfile(CREDENTIAL, auth / CREDENTIAL.name)
+            (auth / "other.json").write_text('{"type":"unrelated","gateway_id":"default"}')
             config_path = root / "config.yaml"
             config_path.write_text(json.dumps(config))
             config_path.chmod(0o600)
@@ -352,23 +368,37 @@ def main():
                     assert plugin["registered"] and plugin["effective_enabled"], "Native plugin failed registration"
                     assert plugin["metadata"]["version"] == version, "Embedded version differs from release version"
 
-                    status, body, _ = fetch(base, RESOURCE_PATH)
-                    assert status == 200 and b"OMP Gateway Usage" in body, "Static plugin resource failed"
-                    assert PRIVATE_SENTINEL.encode() not in body and GATEWAY_TOKEN.encode() not in body
-
+                    assert plugin["supports_quota"] and not plugin["supports_oauth"]
+                    assert not plugin.get("menus"), "Standalone plugin menu still registered"
+                    status, body, _ = fetch(base, "/v8/management/credentials", admin)
+                    assert status == 200, f"Credential listing returned HTTP {status}"
+                    files = {item["name"]: item for item in json.loads(body)["files"]}
+                    credential = files[CREDENTIAL.name]
+                    assert credential["provider"] == "omp-gateway" and credential["supports_quota"]
+                    assert credential["quota_plugin_id"] == PLUGIN and not credential["disabled"]
+                    assert not files["other.json"].get("supports_quota")
+                    request = {"auth_index": credential["auth_index"]}
+                    assert request["auth_index"]
                     assert fetch(base, "/v1/models")[0] == 401, "Anonymous inference access was accepted"
                     status, body, _ = fetch(base, "/v1/models", caller)
-                    assert status == 200, f"Inference key was rejected by /v1/models with HTTP {status}"
-                    assert isinstance(json.loads(body)["data"], list), "Inference key did not receive a model list"
-                    assert fetch(base, USAGE_PATH)[0] == 401, "Anonymous quota access was accepted"
-                    assert fetch(base, USAGE_PATH, caller)[0] == 401, "Inference key gained management access"
+                    assert status == 200 and json.loads(body)["data"] == [], "Unexpected inference models"
+                    assert fetch(base, QUOTA_PATH, payload=request)[0] == 401
+                    assert fetch(base, QUOTA_PATH, caller, payload=request)[0] == 401
+                    other = {"auth_index": files["other.json"]["auth_index"]}
+                    assert fetch(base, QUOTA_PATH, admin, payload=other)[0] == 502
+                    assert gateway.usage_requests == 0, "Unrelated credential reached Gateway"
 
-                    status, body, headers = fetch(base, USAGE_PATH, admin)
+                    status, body, _ = fetch(base, QUOTA_PATH, admin, payload=request)
                     assert status == 200, f"Authenticated quota query returned {status}"
-                    assert headers.get("Cache-Control") == "no-store"
+                    assert gateway.usage_requests == 1
                     assert PRIVATE_SENTINEL.encode() not in body and GATEWAY_TOKEN.encode() not in body
-                    limits = json.loads(body)["reports"][0]["limits"]
-                    assert limits[0]["usedPercent"] == 25 and limits[0]["remainingPercent"] == 75
+                    buckets = json.loads(body)["groups"][0]["buckets"]
+                    assert [(b["description"], b["window"], b["remainingFraction"]) for b in buckets] == [
+                        ("Claude 5 Hour", "5h", 0.75),
+                        ("Claude 7 Day", "Weekly", 0.5),
+                        ("Claude 7 Day (Fable)", "Weekly", 1),
+                    ]
+                    assert all(b["resetTime"].endswith("Z") for b in buckets)
                     print(
                         f"PASS: CPA {CPA_VERSION} {goos}/{goarch}, native version {version}, "
                         f"quota projection, management boundary, library {library.name}"

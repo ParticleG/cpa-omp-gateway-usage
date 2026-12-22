@@ -60,12 +60,11 @@ jobs:
           python scripts/package.py "$version"
           printf 'VERSION=%s\n' "$version" >> "$GITHUB_ENV"
 
-      - name: Verify JavaScript and native CPA integration
+      - name: Verify native CPA quota integration
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
         run: |
-          node --check web/app.js
           python scripts/smoke.py "dist/omp-gateway-usage_${VERSION}_${TARGET}.zip" "$VERSION"
 
       - name: Upload verified platform archive

@@ -2,9 +2,10 @@
 
 use std::io::Read as _;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
 use url::Url;
@@ -139,7 +140,7 @@ impl UsageClient {
         }
     }
 
-    pub(crate) fn fetch(&self, config: &Config) -> Result<UsageView, String> {
+    pub(crate) fn fetch(&self, config: &Config) -> Result<Value, String> {
         let token = read_token(&config.token_file)?;
         let target = Url::parse(&usage_url(config)).map_err(|_| ERR_CONFIG.to_owned())?;
         let mut response = self
@@ -205,7 +206,6 @@ struct GatewayUsage {
 #[serde(rename_all = "camelCase")]
 struct GatewayReport {
     provider: Option<String>,
-    fetched_at: Option<i64>,
     limits: Option<Vec<Option<GatewayLimit>>>,
 }
 
@@ -233,83 +233,70 @@ struct GatewayAmount {
     used_fraction: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct UsageView {
-    generated_at: i64,
-    reports: Vec<ReportView>,
+fn reset_time(millis: i64) -> Option<String> {
+    // The formatter supports dates up to 9999-12-31. Never invent an epoch reset.
+    if !(1..=253_402_300_799_999).contains(&millis) {
+        return None;
+    }
+    let instant = UNIX_EPOCH.checked_add(Duration::from_millis(millis as u64))?;
+    Some(humantime::format_rfc3339_millis(instant).to_string())
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ReportView {
-    provider: &'static str,
-    fetched_at: i64,
-    limits: Vec<LimitView>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LimitView {
-    label: String,
-    used_percent: Option<f64>,
-    remaining_percent: Option<f64>,
-    resets_at: i64,
-    duration_ms: i64,
-}
-
-fn sanitize_usage(upstream: GatewayUsage) -> Result<UsageView, &'static str> {
-    let GatewayUsage {
-        generated_at,
-        reports,
-    } = upstream;
-    let reports = reports.unwrap_or_default();
-    let mut report_views = Vec::with_capacity(reports.len());
-    for report in reports.into_iter().flatten() {
+fn sanitize_usage(upstream: GatewayUsage) -> Result<Value, &'static str> {
+    let mut groups = Vec::new();
+    for report in upstream.reports.into_iter().flatten().flatten() {
         if report.provider.as_deref() != Some("anthropic") {
             continue;
         }
-        let limits = report.limits.unwrap_or_default();
-        let mut limit_views = Vec::with_capacity(limits.len());
-        for limit in limits.into_iter().flatten() {
-            let Some(amount) = limit.amount.as_ref() else {
-                continue;
-            };
+        let mut buckets = Vec::new();
+        for limit in report.limits.into_iter().flatten().flatten() {
+            let Some(amount) = limit.amount else { continue };
             if amount.unit.as_deref() != Some("percent") {
                 continue;
             }
-            let used = match amount.used_fraction {
-                Some(fraction) => Some(fraction * 100.0),
-                None => match (amount.used, amount.limit) {
-                    (Some(used), Some(capacity)) if capacity > 0.0 => Some(used / capacity * 100.0),
-                    _ => None,
-                },
+            // CPA's remainingFraction is non-nullable. Omit unknown limits:
+            // serializing a missing fraction as zero would mean exhausted.
+            let used = match (amount.used_fraction, amount.used, amount.limit) {
+                (Some(fraction), _, _) => fraction,
+                (None, Some(used), Some(capacity)) if capacity > 0.0 => used / capacity,
+                _ => continue,
             };
-            // Invalid arithmetic is an upstream error, not missing quota.
-            if used.is_some_and(|value| !value.is_finite()) {
+            if !used.is_finite() || used > f64::MAX / 100.0 {
                 return Err(ERR_SCHEMA);
             }
-            let used_percent = used.filter(|value| *value >= 0.0);
-            let remaining_percent = used_percent.map(|value| (100.0 - value).max(0.0));
-            let window = limit.window.as_ref();
-            limit_views.push(LimitView {
-                label: limit.label.unwrap_or_default(),
-                used_percent,
-                remaining_percent,
-                resets_at: window.and_then(|window| window.resets_at).unwrap_or(0),
-                duration_ms: window.and_then(|window| window.duration_ms).unwrap_or(0),
+            if used < 0.0 {
+                continue;
+            }
+            let window = match limit.window.as_ref().and_then(|w| w.duration_ms) {
+                Some(18_000_000) => "5h",
+                Some(604_800_000) => "Weekly",
+                _ => "Quota",
+            };
+            let mut bucket = json!({
+                "window": window,
+                "description": limit.label.as_deref().unwrap_or(window),
+                "remainingFraction": (1.0 - used).max(0.0)
             });
+            if let Some(reset) = limit.window.and_then(|w| w.resets_at).and_then(reset_time) {
+                bucket["resetTime"] = Value::String(reset);
+            }
+            buckets.push(bucket);
         }
-        report_views.push(ReportView {
-            provider: "anthropic",
-            fetched_at: report.fetched_at.unwrap_or(0),
-            limits: limit_views,
-        });
+        if !buckets.is_empty() {
+            let mut group = json!({"displayName": "Claude"});
+            group["buckets"] = Value::Array(buckets);
+            groups.push(group);
+        }
     }
-    Ok(UsageView {
-        generated_at: generated_at.unwrap_or(0),
-        reports: report_views,
-    })
+    // One file represents a Gateway, not an inferred account identity.
+    if groups.len() > 1 {
+        for (index, group) in groups.iter_mut().enumerate() {
+            group["displayName"] = Value::String(format!("Claude subscription {}", index + 1));
+        }
+    }
+    let mut quota = json!({});
+    quota["groups"] = Value::Array(groups);
+    Ok(quota)
 }
 
 #[cfg(test)]
@@ -513,9 +500,7 @@ mod tests {
         let server = spawn_server(move |_| http_response(200, "OK", &[], &body));
         let (_directory, config) = token_config(&format!("{}/", server.url()));
 
-        let view =
-            serde_json::to_value(UsageClient::new().fetch(&config).expect("quota projection"))
-                .expect("serialize projected quota");
+        let view = UsageClient::new().fetch(&config).expect("quota projection");
 
         let requests = server.requests();
         assert_eq!(requests.len(), 1);
@@ -527,19 +512,18 @@ mod tests {
         );
         assert_eq!(requests[0].accept.as_deref(), Some("application/json"));
 
-        assert_eq!(view["generatedAt"].as_i64(), Some(1_793_010_268_749));
-        let reports = view["reports"].as_array().expect("reports array");
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0]["provider"].as_str(), Some("anthropic"));
-        assert_eq!(reports[0]["fetchedAt"].as_i64(), Some(1_793_010_268_169));
-        let limits = reports[0]["limits"].as_array().expect("limits array");
-        assert_eq!(limits.len(), 1);
-        let limit = &limits[0];
-        assert_eq!(limit["label"].as_str(), Some("Claude 5 Hour"));
-        assert_eq!(limit["usedPercent"].as_f64(), Some(12.0));
-        assert_eq!(limit["remainingPercent"].as_f64(), Some(88.0));
-        assert_eq!(limit["resetsAt"].as_i64(), Some(1_793_026_800_059));
-        assert_eq!(limit["durationMs"].as_i64(), Some(18_000_000));
+        assert_eq!(
+            view,
+            json!({"groups": [{
+                "displayName": "Claude",
+                "buckets": [{
+                    "description": "Claude 5 Hour",
+                    "window": "5h",
+                    "remainingFraction": 0.88,
+                    "resetTime": "2026-10-26T15:00:00.059Z"
+                }]
+            }]})
+        );
 
         let serialized = view.to_string();
         for private in [
@@ -565,50 +549,37 @@ mod tests {
         )
         .expect("usage fixture");
         let view = sanitize_usage(input).expect("finite quota");
-        let limits = &view.reports[0].limits;
-        assert_eq!(limits.len(), 4);
-        assert!(limits[0].used_percent.is_none());
-        assert!(limits[0].remaining_percent.is_none());
-        assert_eq!(limits[1].used_percent, Some(0.0));
-        assert_eq!(limits[1].remaining_percent, Some(100.0));
-        assert!(
-            limits[2]
-                .used_percent
-                .is_some_and(|used| (used - 110.0).abs() < 1e-9)
-        );
-        assert_eq!(limits[2].remaining_percent, Some(0.0));
-        assert!(limits[3].used_percent.is_none());
-        assert!(limits[3].remaining_percent.is_none());
-
-        let serialized = serde_json::to_value(&view).expect("serialize usage");
-        assert!(serialized["reports"][0]["limits"][0]["usedPercent"].is_null());
-        assert!(serialized["reports"][0]["limits"][0]["remainingPercent"].is_null());
+        let buckets = view["groups"][0]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0]["remainingFraction"], 1.0);
+        assert_eq!(buckets[1]["remainingFraction"], 0.0);
+        assert!(buckets[0].get("resetTime").is_none());
     }
 
     #[test]
-    fn null_nested_quota_fields_use_zero_values() {
-        let input: GatewayUsage = serde_json::from_slice(
-            br#"{"generatedAt":42,"reports":[null,{"provider":"anthropic","fetchedAt":null,"limits":null},{"provider":"anthropic","limits":[null,{"label":null,"window":null,"amount":null},{"label":null,"window":{"durationMs":null,"resetsAt":null},"amount":{"unit":"percent","used":0,"limit":100}}]},{"provider":"anthropic"}]}"#,
-        )
-        .expect("null usage fixture");
-        let view = sanitize_usage(input).expect("nullable quota fields");
-        assert_eq!(view.generated_at, 42);
-        assert_eq!(view.reports.len(), 3);
-
-        assert_eq!(view.reports[0].fetched_at, 0);
-        assert!(view.reports[0].limits.is_empty());
-
-        assert_eq!(view.reports[1].fetched_at, 0);
-        assert_eq!(view.reports[1].limits.len(), 1);
-        let limit = &view.reports[1].limits[0];
-        assert_eq!(limit.label, "");
-        assert_eq!(limit.resets_at, 0);
-        assert_eq!(limit.duration_ms, 0);
-        assert_eq!(limit.used_percent, Some(0.0));
-        assert_eq!(limit.remaining_percent, Some(100.0));
-
-        assert_eq!(view.reports[2].fetched_at, 0);
-        assert!(view.reports[2].limits.is_empty());
+    fn missing_reports_and_ambiguous_accounts_never_merge_quota() {
+        let input: GatewayUsage = serde_json::from_value(json!({"reports": [
+            null, {"provider":"anthropic","limits":null},
+            {"provider":"anthropic","limits":[null,{"amount":null}]}
+        ]}))
+        .unwrap();
+        assert_eq!(sanitize_usage(input).unwrap(), json!({"groups": []}));
+        let report = json!({"provider":"anthropic","limits":[{
+            "label":"Claude 7 Day (Fable)",
+            "amount":{"unit":"percent","usedFraction":0.2},
+            "window":{"durationMs":604800000,"resetsAt":i64::MAX}
+        }]});
+        let input = serde_json::from_value(json!({"reports":[report,report]})).unwrap();
+        let view = sanitize_usage(input).unwrap();
+        let groups = view["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_ne!(groups[0]["displayName"], groups[1]["displayName"]);
+        assert_eq!(
+            groups[0]["buckets"][0]["description"],
+            "Claude 7 Day (Fable)"
+        );
+        assert_eq!(groups[0]["buckets"][0]["window"], "Weekly");
+        assert!(groups[0]["buckets"][0].get("resetTime").is_none());
     }
 
     #[test]

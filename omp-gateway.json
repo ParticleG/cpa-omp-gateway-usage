@@ -1,0 +1,5 @@
+{
+  "type": "omp-gateway",
+  "gateway_id": "default",
+  "disabled": false
+}

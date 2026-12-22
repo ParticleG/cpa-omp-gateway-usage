@@ -8,20 +8,7 @@ use serde_json::{Value, json};
 
 use crate::usage::{Config, UsageClient};
 
-#[cfg(test)]
-const RESOURCE_PATH: &str = "/v0/resource/plugins/omp-gateway-usage";
-const STATUS_PATH: &str = "/v0/resource/plugins/omp-gateway-usage/status";
-const APP_JS_PATH: &str = "/v0/resource/plugins/omp-gateway-usage/app.js";
-const STYLE_CSS_PATH: &str = "/v0/resource/plugins/omp-gateway-usage/style.css";
-const USAGE_PATH: &str = "/v0/management/plugins/omp-gateway-usage/usage";
-
-const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
-const APP_JS: &[u8] = include_bytes!("../web/app.js");
-const STYLE_CSS: &[u8] = include_bytes!("../web/style.css");
-
-const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
-const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'self'; form-action 'none'";
-const UNCONFIGURED_ERROR: &str = "Gateway token file is unavailable; check the server-side mount.";
+const PROVIDER: &str = "omp-gateway";
 const ENCODING_FALLBACK: &[u8] =
     br#"{"ok":false,"error":{"code":"encoding_error","message":"cannot encode plugin response"}}"#;
 
@@ -53,7 +40,7 @@ impl Plugin {
                 result: None,
                 error: Some(RpcError {
                     code: "plugin_error",
-                    message,
+                    message: &message,
                 }),
             }),
         }
@@ -64,12 +51,22 @@ impl Plugin {
         let _ = state.take();
     }
 
-    fn handle(&self, method: &str, raw: &[u8]) -> Result<Value, &'static str> {
+    fn handle(&self, method: &str, raw: &[u8]) -> Result<Value, Cow<'static, str>> {
         match method {
-            "plugin.register" | "plugin.reconfigure" => self.configure(raw),
-            "management.register" => Ok(management_registration()),
-            "management.handle" => handle_management(self, raw),
-            _ => Err("unsupported plugin method"),
+            "plugin.register" | "plugin.reconfigure" => Ok(self.configure(raw)?),
+            "quota.identifier" => Ok(json!({"identifier": PROVIDER})),
+            "quota.describe" => Ok(json!({
+                "supported_providers": [PROVIDER],
+                "display_name": "OMP Gateway Usage",
+                "supports_reset": false
+            })),
+            "quota.fetch" => {
+                validate_credential(raw)?;
+                let runtime = self.snapshot().ok_or("Gateway is not configured")?;
+                Ok(runtime.client.fetch(&runtime.config)?)
+            }
+            "quota.reset" => Ok(json!({"success": false, "message": "Quota is read-only"})),
+            _ => Err("unsupported plugin method".into()),
         }
     }
 
@@ -140,75 +137,37 @@ fn parse_registration(raw: &[u8]) -> Result<(u32, Option<Vec<u8>>), &'static str
     Ok((request.schema_version, yaml))
 }
 
-#[derive(Default, Deserialize)]
-struct ManagementRequest<'a> {
-    #[serde(rename = "Method", borrow, default)]
-    method: Cow<'a, str>,
-    #[serde(rename = "Path", borrow, default)]
-    path: Cow<'a, str>,
+#[derive(Deserialize)]
+struct QuotaRequest<'a> {
+    auth_index: &'a str,
+    provider: &'a str,
+    #[serde(borrow)]
+    metadata: Credential<'a>,
 }
 
-fn parse_management_request(raw: &[u8]) -> Result<ManagementRequest<'_>, &'static str> {
-    serde_json::from_slice::<Option<ManagementRequest<'_>>>(raw)
-        .map(Option::unwrap_or_default)
-        .map_err(|_| "invalid management request")
+#[derive(Deserialize)]
+struct Credential<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    gateway_id: &'a str,
+    #[serde(default)]
+    disabled: bool,
 }
 
-fn handle_management(plugin: &Plugin, raw: &[u8]) -> Result<Value, &'static str> {
-    let request = parse_management_request(raw)?;
-    if request.method != "GET" {
-        let mut response = json_response(405, json!({"error": "Only GET is supported."}));
-        response["Headers"]["Allow"] = json!(["GET"]);
-        return Ok(response);
+// CPA's explicit plugin route accepts an arbitrary auth_index. Only a matching
+// file can select this Gateway; connection details always come from server config.
+fn validate_credential(raw: &[u8]) -> Result<(), &'static str> {
+    const INVALID: &str = "Expected an enabled omp-gateway credential with gateway_id default";
+    let request: QuotaRequest<'_> = serde_json::from_slice(raw).map_err(|_| INVALID)?;
+    if request.auth_index.trim().is_empty()
+        || request.provider != PROVIDER
+        || request.metadata.kind != PROVIDER
+        || request.metadata.gateway_id != "default"
+        || request.metadata.disabled
+    {
+        return Err(INVALID);
     }
-    // Resource routes are public. Only this exact, CPA-authenticated route can read a
-    // token or contact the Gateway.
-    if request.path == USAGE_PATH {
-        let Some(runtime) = plugin.snapshot() else {
-            return Ok(json_response(502, json!({"error": UNCONFIGURED_ERROR})));
-        };
-        return Ok(match runtime.client.fetch(&runtime.config) {
-            Ok(report) => json_response(200, report),
-            Err(error) => json_response(502, json!({"error": error})),
-        });
-    }
-    match request.path.as_ref() {
-        STATUS_PATH => Ok(resource_response(INDEX_HTML, "text/html; charset=utf-8")),
-        APP_JS_PATH => Ok(resource_response(APP_JS, "text/javascript; charset=utf-8")),
-        STYLE_CSS_PATH => Ok(resource_response(STYLE_CSS, "text/css; charset=utf-8")),
-        _ => Ok(json_response(404, json!({"error": "Not found."}))),
-    }
-}
-
-fn json_response(status: u16, value: impl Serialize) -> Value {
-    let (status, body) = match serde_json::to_vec(&value) {
-        Ok(body) => (status, body),
-        Err(_) => (500, br#"{"error":"Cannot encode usage data."}"#.to_vec()),
-    };
-    json!({
-        "StatusCode": status,
-        "Headers": response_headers(JSON_CONTENT_TYPE),
-        "Body": STANDARD.encode(body),
-    })
-}
-
-fn resource_response(body: &[u8], content_type: &str) -> Value {
-    let mut headers = response_headers(content_type);
-    headers["Content-Security-Policy"] = json!([CONTENT_SECURITY_POLICY]);
-    json!({
-        "StatusCode": 200,
-        "Headers": headers,
-        "Body": STANDARD.encode(body),
-    })
-}
-
-fn response_headers(content_type: &str) -> Value {
-    json!({
-        "Content-Type": [content_type],
-        "Cache-Control": ["no-store"],
-        "X-Content-Type-Options": ["nosniff"],
-        "Referrer-Policy": ["no-referrer"],
-    })
+    Ok(())
 }
 
 fn registration_metadata() -> Value {
@@ -232,22 +191,7 @@ fn registration_metadata() -> Value {
                 }
             ]
         },
-        "capabilities": {"management_api": true}
-    })
-}
-
-fn management_registration() -> Value {
-    json!({
-        "routes": [{"Method": "GET", "Path": USAGE_PATH}],
-        "resources": [
-            {
-                "Path": "/status",
-                "Menu": "OMP Gateway Usage",
-                "Description": "Read-only Claude subscription quota from OMP Gateway."
-            },
-            {"Path": "/app.js"},
-            {"Path": "/style.css"}
-        ]
+        "capabilities": {"quota_provider": true}
     })
 }
 
@@ -274,14 +218,6 @@ mod tests {
 
     fn envelope(plugin: &Plugin, method: &str, raw: &[u8]) -> Value {
         serde_json::from_slice(&plugin.dispatch(method, raw)).expect("JSON envelope")
-    }
-
-    fn management(plugin: &Plugin, method: &str, path: &str) -> Value {
-        let request = serde_json::to_vec(&json!({"Method": method, "Path": path}))
-            .expect("management request");
-        let response = envelope(plugin, "management.handle", &request);
-        assert_eq!(response["ok"], true);
-        response["result"].clone()
     }
 
     #[test]
@@ -324,28 +260,36 @@ mod tests {
     }
 
     #[test]
-    fn public_near_match_and_non_get_paths_cannot_read_quota() {
+    fn rejects_unrelated_or_disabled_credentials_before_gateway_access() {
         let plugin = Plugin::new();
-        for path in [
-            format!("{RESOURCE_PATH}/usage"),
-            format!("{RESOURCE_PATH}/status/usage"),
-            format!("{RESOURCE_PATH}/../usage"),
-            format!("{USAGE_PATH}/"),
+        let valid = json!({
+            "auth_index": "test",
+            "provider": "omp-gateway",
+            "metadata": {"type": "omp-gateway", "gateway_id": "default"}
+        });
+        for (path, value) in [
+            ("/auth_index", json!(" ")),
+            ("/provider", json!("claude")),
+            ("/metadata/type", json!("claude")),
+            ("/metadata/gateway_id", json!("secret-sentinel")),
+            ("/metadata/gateway_id", Value::Null),
+            ("/metadata", Value::Null),
+            (
+                "/metadata",
+                json!({"type": PROVIDER, "gateway_id": "default", "disabled": true}),
+            ),
         ] {
-            assert_eq!(
-                management(&plugin, "GET", &path)["StatusCode"],
-                404,
-                "{path}"
+            let mut request = valid.clone();
+            *request.pointer_mut(path).unwrap() = value;
+            let response = envelope(&plugin, "quota.fetch", request.to_string().as_bytes());
+            assert_eq!(response["ok"], false);
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("credential")
             );
-        }
-        for (method, path) in [
-            ("POST", USAGE_PATH),
-            ("DELETE", STATUS_PATH),
-            ("HEAD", APP_JS_PATH),
-        ] {
-            let response = management(&plugin, method, path);
-            assert_eq!(response["StatusCode"], 405, "{method} {path}");
-            assert_eq!(response["Headers"]["Allow"], json!(["GET"]));
+            assert!(!response.to_string().contains("secret-sentinel"));
         }
     }
 

@@ -3,7 +3,6 @@ FROM ${RUST_IMAGE} AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src ./src
-COPY web ./web
 ARG VERSION=dev
 ENV PLUGIN_VERSION=${VERSION}
 ENV RUSTFLAGS="--remap-path-prefix=/src=."

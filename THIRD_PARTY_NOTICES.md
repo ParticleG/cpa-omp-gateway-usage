@@ -6,7 +6,7 @@ The project license does not replace the licenses of the components below. These
 
 Source: https://github.com/router-for-me/CLIProxyAPI/tree/v8.0.43/examples/plugin
 
-The native ABI bridge and management registration follow CPA's examples, adapted to this plugin's read-only usage interface.
+The native ABI bridge follows CPA's examples, adapted to this plugin's read-only quota interface.
 
 MIT License
 
@@ -31,15 +31,17 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-## Key Model Access management-session integration
+## humantime 2.4.0 (MIT)
 
-Source: https://github.com/LTbinglingfeng/key-model-access
+Source: https://crates.io/crates/humantime/2.4.0
 
-The CPAMC secureStorage v1 decoding and saved management-session lookup in `web/app.js` were adapted from Key Model Access. The surrounding quota UI and request lifecycle are specific to this plugin.
+Copyright (c) 2016 The humantime Developers
 
-MIT License
+Includes parts of http date with the following copyright:
+Copyright (c) 2016 Pyfisch
 
-Copyright (c) 2026 Supra4E8C
+Includes portions of musl libc with the following copyright:
+Copyright © 2005-2013 Rich Felker
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -58,9 +60,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-
-[Showing lines 1-61 of 374. Use :62 to continue]
 
 ## Rust standard library 1.96.0
 
